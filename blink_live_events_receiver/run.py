@@ -254,7 +254,7 @@ class Receiver:
                 delay = min(delay * 2, RETRY_MAX_SECONDS)
 
 
-def serve_page(receiver: Receiver) -> None:
+def serve_page(receiver: Receiver) -> ThreadingHTTPServer:
     page = PAGE_PATH.read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
@@ -320,6 +320,7 @@ def serve_page(receiver: Receiver) -> None:
     server = ThreadingHTTPServer(("0.0.0.0", INGRESS_PORT), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, name="ingress", daemon=True).start()
+    return server
 
 
 class ReceiverPackage:
