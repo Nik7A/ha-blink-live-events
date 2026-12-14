@@ -1,9 +1,9 @@
 """Home Assistant app entry point for the Blink Live Events receiver.
 
-Runs the same receiver as the standalone container. The one-time Blink
-sign-in that the standalone setup does with ``register-blink`` happens on a
-small page served through Home Assistant Ingress instead, since an app has no
-interactive terminal.
+Runs the receiver's ``run`` loop, the same code as the standalone ``run``
+command. The Blink sign-in that the standalone setup does in a terminal
+happens on a small page served through Home Assistant Ingress instead, since
+an app has no interactive terminal.
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import signal
 import sys
 import threading
 import time
@@ -22,10 +21,6 @@ from pathlib import Path
 DATA_DIR = Path("/data")
 OPTIONS_PATH = DATA_DIR / "options.json"
 PAGE_PATH = Path(__file__).with_name("index.html")
-# The FCM token this app last associated with the Blink session. The
-# receiver's own state does not record it, and a new FCM identity is useless
-# until Blink knows its token.
-ASSOCIATED_TOKEN_PATH = DATA_DIR / "app-associated-fcm-token"
 INGRESS_PORT = 8099
 # Home Assistant's Ingress proxy; the page is not reachable any other way.
 INGRESS_PEER = "172.30.32.2"
@@ -96,39 +91,6 @@ def notify(title: str, message: str) -> None:
     )
 
 
-def read_state(name: str) -> dict:
-    try:
-        with (DATA_DIR / name).open(encoding="utf-8") as stream:
-            value = json.load(stream)
-    except (OSError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
-def forget(*names: str) -> None:
-    for name in names:
-        (DATA_DIR / name).unlink(missing_ok=True)
-
-
-def associated_token() -> str:
-    try:
-        return ASSOCIATED_TOKEN_PATH.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-
-
-def remember_associated_token(token: str) -> None:
-    ASSOCIATED_TOKEN_PATH.write_text(token + "\n", encoding="utf-8")
-    os.chmod(ASSOCIATED_TOKEN_PATH, 0o600)
-
-
-def restore_default_signals() -> None:
-    # listen() points SIGTERM/SIGINT at its own stop flag; once it has
-    # returned, a stop request must end the process again.
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    signal.signal(signal.SIGINT, signal.default_int_handler)
-
-
 class Receiver:
     """State shared between the receiver loop and the Ingress page."""
 
@@ -166,81 +128,36 @@ class Receiver:
             except Exception as error:  # shown on the page; the user can retry
                 log(f"Blink sign-in did not complete: {error}")
                 return f"Blink did not accept the sign-in ({error}). Start again with Sign in to Blink."
-            remember_associated_token(read_state(self.r.FCM_STATE_NAME).get("fcm_token", ""))
             self.set_status("starting")
             self.signed_in.set()
         return None
 
-    def run_once(self) -> bool:
-        """Get registered and signed in, then listen.
+    def sign_in(self, _data_dir: Path) -> None:
+        """Called by the receiver when Blink needs a sign-in; waits for the page."""
+        self.signed_in.clear()
+        self.set_status("sign_in_needed")
+        log("Blink sign-in needed: open this app's Web UI in Home Assistant")
+        notify(
+            "Blink Live Events needs a Blink sign-in",
+            "Blink events are not reaching Home Assistant until you sign in to Blink again.",
+        )
+        self.signed_in.wait()
+        log("Blink sign-in complete")
 
-        Returns True once the listener stopped on request, False when the
-        loop should go round again.
-        """
-        self.set_status("starting")
-        if read_state(self.r.FCM_STATE_NAME).get("status") != "ready":
-            log("Creating the receiver's FCM identity")
-        # Returns at once when the identity is ready; otherwise creates,
-        # resumes or renews it.
-        self.r.register_fcm(None, DATA_DIR)
-        fcm_token = read_state(self.r.FCM_STATE_NAME).get("fcm_token", "")
-
-        auth = read_state(self.r.AUTH_STATE_NAME)
-        if all(auth.get(key) for key in ("tier", "account_id", "client_id")):
-            if fcm_token != associated_token():
-                log("Pointing the Blink session at the receiver's current FCM identity")
-                try:
-                    self.r.associate_fcm_token(DATA_DIR, interactive=False)
-                except self.r.BlinkAccountError as error:
-                    if error.reason != "sign_in_required":
-                        raise
-                    forget(self.r.AUTH_STATE_NAME)
-                    return False
-                remember_associated_token(fcm_token)
-        else:
-            self.signed_in.clear()
-            self.set_status("sign_in_needed")
-            log("Blink sign-in needed: open this app's Web UI in Home Assistant")
-            notify(
-                "Blink Live Events needs a Blink sign-in",
-                "Blink events are not reaching Home Assistant until you sign in to Blink again.",
-            )
-            self.signed_in.wait()
-            log("Blink sign-in complete")
-
+    def listening(self) -> None:
         self.set_status("running")
         persistent_notification("dismiss", {"notification_id": NOTIFICATION_ID})
-        try:
-            self.r.listen(DATA_DIR)
-            return True
-        except RuntimeError as error:
-            # The receiver names the standalone command that would fix the
-            # problem; do the equivalent here and go round again.
-            message = str(error)
-            if "register-fcm" in message:
-                # A fresh identity; the next round points the Blink session at
-                # it and asks for a sign-in only if Blink wants one.
-                forget(self.r.FCM_STATE_NAME)
-            elif "register-blink" in message or getattr(error, "reason", "") == "sign_in_required":
-                # Also drop the identity: one renewed moments ago carries a
-                # renewal deadline that a sign-in taken later would miss.
-                forget(self.r.FCM_STATE_NAME, self.r.AUTH_STATE_NAME)
-            else:
-                raise
-            log(f"Receiver stopped: {message}")
-            self.set_status("starting", "Recovering…")
-            return False
-        finally:
-            restore_default_signals()
 
     def run(self) -> int:
         delay = RETRY_MIN_SECONDS
         while True:
             started = time.monotonic()
+            self.set_status("starting")
             try:
-                if self.run_once():
-                    return 0
-                delay = RETRY_MIN_SECONDS
+                # Registers, signs in through the page when Blink needs it,
+                # listens and recovers what it can; returns once stopped.
+                self.r.run(DATA_DIR, self.sign_in, on_listening=self.listening)
+                return 0
             except Exception as error:  # keep trying; never leave the app stopped
                 if time.monotonic() - started >= HEALTHY_RUN_SECONDS:
                     delay = RETRY_MIN_SECONDS
@@ -327,15 +244,11 @@ class ReceiverPackage:
     """The parts of the receiver package the app uses."""
 
     def __init__(self) -> None:
-        from receiver.blink_live_events import blink_account, daemon, fcm_registration
+        from receiver.blink_live_events import blink_account, daemon
 
-        self.AUTH_STATE_NAME = blink_account.AUTH_STATE_NAME
-        self.BlinkAccountError = blink_account.BlinkAccountError
         self.associate_fcm_token = blink_account.associate_fcm_token
         self.start_sign_in = blink_account.start_sign_in
-        self.FCM_STATE_NAME = fcm_registration.STATE_NAME
-        self.register_fcm = fcm_registration.register_fcm
-        self.listen = daemon.listen
+        self.run = daemon.run
 
 
 def main() -> int:

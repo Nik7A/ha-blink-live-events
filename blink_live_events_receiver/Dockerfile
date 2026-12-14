@@ -1,9 +1,11 @@
 # The app runs the published receiver image unchanged; run.py only adds the
 # Home Assistant app glue (options, the Blink sign-in page, notifications).
-# The release workflow keeps this tag in step with config.yaml's version.
-# Supervisor builds run.py from the branch it tracks on top of this pinned
-# image, so run.py must keep working with the last released receiver.
-FROM ghcr.io/coreyhayward/ha-blink-live-events:v0.2.0
+# The release workflow pins this tag to the release, in step with
+# config.yaml's version. Supervisor builds run.py from the branch it tracks on
+# top of that image, so between releases run.py must keep working with the
+# last released receiver. Until the first release with daemon.run this is the
+# main image.
+FROM ghcr.io/coreyhayward/ha-blink-live-events:main
 
 LABEL \
     org.opencontainers.image.title="Blink Live Events Receiver" \

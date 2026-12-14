@@ -18,6 +18,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import receiver.blink_live_events.daemon as daemon
 from receiver.blink_live_events.blink_account import AUTH_STATE_NAME, BlinkAccountError
 from receiver.blink_live_events.fcm_registration import STATE_NAME as FCM_STATE_NAME
 
@@ -31,12 +32,17 @@ AUTH = {"tier": "u011", "account_id": 1, "client_id": 2}
 
 
 class AppTestCase(unittest.TestCase):
+    """Runs the app on the real receiver loop (daemon.run).
+
+    Only registration, renewal and the listener itself are replaced, since
+    they would reach Google and Blink.
+    """
+
     def setUp(self) -> None:
         self.data_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for name, value in (
             ("DATA_DIR", self.data_dir),
             ("OPTIONS_PATH", self.data_dir / "options.json"),
-            ("ASSOCIATED_TOKEN_PATH", self.data_dir / "app-associated-fcm-token"),
             ("RETRY_MIN_SECONDS", 0),
         ):
             self.enterContext(patch.object(run, name, value))
@@ -44,41 +50,47 @@ class AppTestCase(unittest.TestCase):
         self.enterContext(
             patch.object(run, "persistent_notification", lambda service, data: self.notifications.append((service, data)))
         )
-        # run_once runs on a worker thread in some tests; signals can only be
-        # touched from the main thread.
-        self.enterContext(patch.object(run, "restore_default_signals", lambda: None))
         self.enterContext(redirect_stdout(StringIO()))
 
-        self.fcm_tokens = iter(f"token-{n}" for n in range(1, 100))
+        self.listen_results: list = []
+        self.register_fcm = self.enterContext(patch.object(daemon, "register_fcm", side_effect=self._register_fcm))
+        self.renew = self.enterContext(patch.object(daemon, "renew_fcm", side_effect=self._renew))
+        self.reassociate = self.enterContext(patch.object(daemon, "associate_fcm_token", side_effect=self._associate))
+        self.listen = self.enterContext(patch.object(daemon, "listen", side_effect=self._listen))
         self.package = run.ReceiverPackage()
-        self.package.register_fcm = Mock(side_effect=self._register_fcm)
         self.package.start_sign_in = Mock(return_value="https://api.oauth.blink.com/oauth/v2/authorize?x=1")
         self.package.associate_fcm_token = Mock(side_effect=self._associate)
-        self.package.listen = Mock()
         self.receiver = run.Receiver(self.package)
 
     def _register_fcm(self, _config, data_dir: Path) -> Path:
         path = data_dir / FCM_STATE_NAME
         if not path.exists():
-            path.write_text(json.dumps({"status": "ready", "fcm_token": next(self.fcm_tokens)}))
+            path.write_text(json.dumps({"status": "ready", "fcm_token": "token-1"}))
         return path
+
+    def _renew(self, data_dir: Path) -> None:
+        (data_dir / FCM_STATE_NAME).write_text(json.dumps({"status": "ready", "fcm_token": "token-2"}))
+        self.reassociate(data_dir, interactive=False)
+
+    def _listen(self, _data_dir: Path, _heartbeat_seconds: int) -> None:
+        self.assertEqual(self.receiver.status, "running")
+        result = self.listen_results.pop(0) if self.listen_results else None
+        if result is not None:
+            raise result
 
     def _associate(self, data_dir: Path, callback_url=None, interactive=True) -> Path:
+        token = json.loads((data_dir / FCM_STATE_NAME).read_text())["fcm_token"]
         path = data_dir / AUTH_STATE_NAME
-        path.write_text(json.dumps(AUTH))
+        path.write_text(json.dumps({**AUTH, "associated_fcm_token": token}))
         return path
 
-    def write_state(self, name: str, value: dict) -> None:
-        (self.data_dir / name).write_text(json.dumps(value))
+    def signed_in(self) -> None:
+        self._register_fcm(None, self.data_dir)
+        self._associate(self.data_dir)
 
-    def signed_in(self, token: str = "token-0") -> None:
-        self.write_state(FCM_STATE_NAME, {"status": "ready", "fcm_token": token})
-        self.write_state(AUTH_STATE_NAME, AUTH)
-        run.remember_associated_token(token)
-
-    def run_once_in_thread(self) -> tuple[threading.Thread, list]:
+    def run_in_thread(self) -> tuple[threading.Thread, list]:
         result: list = []
-        thread = threading.Thread(target=lambda: result.append(self.receiver.run_once()), daemon=True)
+        thread = threading.Thread(target=lambda: result.append(self.receiver.run()), daemon=True)
         thread.start()
         for _ in range(200):
             if self.receiver.status == "sign_in_needed":
@@ -89,22 +101,21 @@ class AppTestCase(unittest.TestCase):
 
 class SignInTests(AppTestCase):
     def test_first_start_asks_for_sign_in_and_listens_after_it(self) -> None:
-        thread, result = self.run_once_in_thread()
+        thread, result = self.run_in_thread()
         self.assertEqual(self.receiver.status, "sign_in_needed")
         self.assertEqual(self.notifications[-1][0], "create")
-        self.package.listen.assert_not_called()
+        self.listen.assert_not_called()
 
         self.assertIsNone(self.receiver.finish_sign_in(CALLBACK))
         thread.join(2)
 
-        self.assertEqual(result, [True])
+        self.assertEqual(result, [0])
         self.package.associate_fcm_token.assert_called_once_with(run.DATA_DIR, callback_url=CALLBACK)
-        self.package.listen.assert_called_once_with(run.DATA_DIR)
-        self.assertEqual(run.associated_token(), "token-1")
+        self.listen.assert_called_once()
         self.assertEqual(self.notifications[-1][0], "dismiss")
 
     def test_rejects_an_address_that_is_not_the_callback(self) -> None:
-        thread, _ = self.run_once_in_thread()
+        thread, _ = self.run_in_thread()
         error = self.receiver.finish_sign_in("https://example.com/signin/callback?code=abc")
         self.assertIn("not a Blink sign-in callback", error)
         self.package.associate_fcm_token.assert_not_called()
@@ -112,7 +123,7 @@ class SignInTests(AppTestCase):
         thread.join(2)
 
     def test_a_rejected_callback_keeps_waiting_for_sign_in(self) -> None:
-        thread, result = self.run_once_in_thread()
+        thread, result = self.run_in_thread()
         self.package.associate_fcm_token.side_effect = BlinkAccountError("oauth", "invalid_grant")
         error = self.receiver.finish_sign_in(CALLBACK)
         self.assertIn("did not accept", error)
@@ -122,7 +133,7 @@ class SignInTests(AppTestCase):
         self.package.associate_fcm_token.side_effect = self._associate
         self.assertIsNone(self.receiver.finish_sign_in(CALLBACK))
         thread.join(2)
-        self.assertEqual(result, [True])
+        self.assertEqual(result, [0])
 
     def test_sign_in_is_refused_when_not_needed(self) -> None:
         self.receiver.set_status("running")
@@ -131,57 +142,42 @@ class SignInTests(AppTestCase):
         self.assertIn("No sign-in", error)
         self.package.start_sign_in.assert_not_called()
 
+    def test_blink_asking_for_a_new_sign_in_shows_the_page_again(self) -> None:
+        self.signed_in()
+        self.listen_results = [daemon.SetupRequired("run register-blink", {daemon.BLINK})]
+        thread, result = self.run_in_thread()
+        self.assertEqual(self.receiver.status, "sign_in_needed")
+        self.receiver.finish_sign_in(CALLBACK)
+        thread.join(2)
+        self.assertEqual(result, [0])
+        self.assertEqual(self.listen.call_count, 2)
+
 
 class RecoveryTests(AppTestCase):
-    def test_restart_with_the_same_identity_just_listens(self) -> None:
+    def test_signed_in_receiver_just_listens(self) -> None:
         self.signed_in()
-        self.assertTrue(self.receiver.run_once())
+        self.assertEqual(self.receiver.run(), 0)
         self.package.associate_fcm_token.assert_not_called()
-        self.package.listen.assert_called_once()
+        self.listen.assert_called_once()
 
-    def test_a_new_fcm_identity_is_associated_without_a_sign_in(self) -> None:
-        self.signed_in("old-token")
-        (self.data_dir / FCM_STATE_NAME).unlink()
-
-        self.assertTrue(self.receiver.run_once())
-
-        self.package.associate_fcm_token.assert_called_once_with(run.DATA_DIR, interactive=False)
-        self.assertEqual(run.associated_token(), "token-1")
-
-    def test_association_that_needs_a_sign_in_drops_the_session(self) -> None:
-        self.signed_in("old-token")
-        (self.data_dir / FCM_STATE_NAME).unlink()
-        self.package.associate_fcm_token.side_effect = BlinkAccountError("oauth", "sign_in_required")
-
-        self.assertFalse(self.receiver.run_once())
-
-        self.assertFalse((self.data_dir / AUTH_STATE_NAME).exists())
-        self.package.listen.assert_not_called()
-
-    def test_fcm_failure_replaces_only_the_identity(self) -> None:
+    def test_rejected_identity_is_replaced_without_the_page(self) -> None:
         self.signed_in()
-        self.package.listen.side_effect = RuntimeError(
-            "FCM login still fails after automatic renewal; run register-fcm and register-blink"
-        )
+        error = daemon.SetupRequired("run register-fcm and register-blink", {daemon.FCM, daemon.BLINK})
+        self.listen_results = [error, error]
+        self.assertEqual(self.receiver.run(), 0)
+        self.renew.assert_called_once_with(run.DATA_DIR)
+        self.package.associate_fcm_token.assert_not_called()
+        self.assertEqual(self.listen.call_count, 3)
 
-        self.assertFalse(self.receiver.run_once())
+    def test_existing_session_is_pointed_at_the_identity_once(self) -> None:
+        self._register_fcm(None, self.data_dir)
+        (self.data_dir / AUTH_STATE_NAME).write_text(json.dumps(AUTH))  # from before the token was recorded
+        self.assertEqual(self.receiver.run(), 0)
+        self.reassociate.assert_called_once_with(run.DATA_DIR, interactive=False)
+        self.receiver.run()
+        self.reassociate.assert_called_once()
 
-        self.assertFalse((self.data_dir / FCM_STATE_NAME).exists())
-        self.assertTrue((self.data_dir / AUTH_STATE_NAME).exists())
-
-    def test_blink_sign_in_failure_drops_identity_and_session(self) -> None:
-        self.signed_in()
-        self.package.listen.side_effect = RuntimeError(
-            "FCM transport login rejected and the receiver's FCM identity was renewed, "
-            "but Blink needs a new sign-in to use it; run register-blink"
-        )
-
-        self.assertFalse(self.receiver.run_once())
-
-        self.assertFalse((self.data_dir / FCM_STATE_NAME).exists())
-        self.assertFalse((self.data_dir / AUTH_STATE_NAME).exists())
-
-    def test_other_errors_are_retried_and_reported(self) -> None:
+    def test_errors_are_retried_and_reported(self) -> None:
         self.signed_in()
         failures = iter([RuntimeError("gcm_register: network")])
 
@@ -191,16 +187,17 @@ class RecoveryTests(AppTestCase):
                 raise error
             return self._register_fcm(config, data_dir)
 
-        self.package.register_fcm.side_effect = register_fcm
-        self.package.listen.side_effect = [RuntimeError("something unexpected"), None]
+        self.register_fcm.side_effect = register_fcm
+        self.listen_results = [RuntimeError("something unexpected")]
 
         with patch.object(run.time, "sleep") as sleep:
             self.assertEqual(self.receiver.run(), 0)
 
         self.assertEqual(sleep.call_count, 2)
-        self.assertEqual(self.package.listen.call_count, 2)
+        self.assertEqual(self.listen.call_count, 2)
         created = [data["title"] for service, data in self.notifications if service == "create"]
         self.assertEqual(created, ["Blink Live Events receiver error"] * 2)
+        self.assertEqual(self.notifications[-1][0], "dismiss")
 
 
 class PageTests(AppTestCase):
@@ -220,7 +217,8 @@ class PageTests(AppTestCase):
             with urllib.request.urlopen(request, timeout=5) as response:
                 return response.status, response.read()
         except urllib.error.HTTPError as error:
-            return error.code, error.read()
+            with error:
+                return error.code, error.read()
 
     def test_serves_the_page_and_status(self) -> None:
         status, body = self.request("")
