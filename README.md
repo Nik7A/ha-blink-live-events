@@ -10,6 +10,8 @@ This is a community reverse-engineered project, not an official Blink, Amazon, G
 
 You need Home Assistant 2026.10.0 or newer, plus a Linux host with Docker Engine, Docker Compose v2, `curl`, and outbound internet access. The receiver can run on a separate host from Home Assistant, but it needs network access to HA's internal URL.
 
+On Home Assistant OS you can skip the Docker host and run the receiver as a Home Assistant app instead: install the integration (step 1), then follow [Run the receiver as a Home Assistant app](#alternative-run-the-receiver-as-a-home-assistant-app).
+
 1. **Install the Home Assistant integration.** In HACS, search for **Blink Live Events**, open the repository, select **Download**, and restart Home Assistant. You can also use the HACS button above. If it is not yet visible in your catalog, add `https://github.com/CoreyHayward/ha-blink-live-events` as a custom **Integration** repository. Add the integration, open **Configure → View receiver URL**, and copy the private URL. For a manual install, copy `custom_components/blink_live_events` into `<config>/custom_components/` and restart HA. If HA cannot show a receiver URL, configure its internal URL in **Settings → System → Network** first.
 
 2. **Prepare the receiver.** On your Linux Docker host, download the Compose file and environment template:
@@ -139,11 +141,19 @@ The listener waits for real Blink pushes. Test one doorbell press and a separate
 
 See [receiver/README.md](receiver/README.md) for registration details, security, and troubleshooting limitations.
 
+### Alternative: run the receiver as a Home Assistant app
+
+On Home Assistant OS (or any install with the Supervisor), the receiver can run as an app next to Home Assistant instead of on a separate Docker host. It uses the same receiver image.
+
+[![Add the repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FCoreyHayward%2Fha-blink-live-events)
+
+Or add `https://github.com/CoreyHayward/ha-blink-live-events` under **Repositories** in the app store's **⋮** menu (**Settings → Apps**). Install **Blink Live Events Receiver**, paste the receiver URL from step 1 into its configuration and start it. Then select **Open Web UI** and sign in to Blink there: the app's own page replaces the terminal steps. Its Documentation tab has the details. This replaces steps 2 and 3.
+
 ### Container images and releases
 
 After validation passes, pushes to `main` publish multi-architecture `linux/amd64` and `linux/arm64` images to GitHub Container Registry with the moving `main` tag and an immutable `sha-…` tag. Use `main` to try the newest code before a stable release.
 
-Create a stable release from **Actions → Release → Run workflow** on the `main` branch. Choose a patch, minor, or major version bump. The workflow updates the Home Assistant integration's manifest version, runs receiver tests, Home Assistant tests, HACS validation, and hassfest, then commits the version update, creates a GitHub release with generated notes, and publishes the versioned image plus `latest`. The `latest` tag always points to the newest stable release.
+Create a stable release from **Actions → Release → Run workflow** on the `main` branch. Choose a patch, minor, or major version bump. The workflow updates the Home Assistant integration's manifest version and the Home Assistant app's version and base image tag, runs receiver tests, Home Assistant tests, HACS validation, and hassfest, then publishes the versioned image plus `latest`, pushes the version commit to `main`, and creates a GitHub release with generated notes. The commit goes to `main` only after the image exists, because the app builds `FROM` that image tag. The `latest` tag always points to the newest stable release.
 
 The image is `ghcr.io/coreyhayward/ha-blink-live-events` and can be pulled anonymously; no GHCR login is needed. The Compose default is `latest`. To pin a stable version, set `BLINK_LIVE_EVENTS_IMAGE_TAG` in `.env` to a published `v*` tag. To build from source instead, clone the repository and run `docker build -f receiver/Dockerfile -t ghcr.io/coreyhayward/ha-blink-live-events:local .`, then set `BLINK_LIVE_EVENTS_IMAGE_TAG=local` in `.env`.
 
